@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/server';
 import { requireAdmin } from '@/lib/auth';
 import { logActivity } from '@/lib/activity';
 import { invalidateTemplateLookup } from '@/lib/pdf/assets';
+import { optimizePdfImages } from '@/lib/pdf/optimize-images';
 import { validateTemplatePdf } from '@/lib/pdf/validate-template';
 
 /**
@@ -32,6 +33,11 @@ import { validateTemplatePdf } from '@/lib/pdf/validate-template';
  * And there is always a way back: publish keeps the previous version, restore
  * puts it back, and "use the original design" drops back to the file that ships
  * with the app — the one thing guaranteed to render.
+ *
+ * A THIRD problem, not an incident but a recurring complaint: plans came out
+ * over the 5 MB email limit, because Canva exports carry print-sized photos. So
+ * finalize also shrinks the photos in the stored file (lib/pdf/optimize-images)
+ * before it becomes a draft. That happens once, here, not on every plan.
  */
 
 export type UploadResult = { ok: boolean; error?: string };
@@ -42,7 +48,9 @@ export type PreparedUpload =
   | { ok: true; pdf: SignedUpload; previews: SignedUpload[] }
   | { ok: false; error: string };
 
-export type FinalizedUpload = { ok: true; draftId: string } | { ok: false; error: string };
+export type FinalizedUpload =
+  | { ok: true; draftId: string; bytesBefore: number; bytesAfter: number }
+  | { ok: false; error: string };
 
 type Kind = 'plan' | 'team';
 type Supabase = Awaited<ReturnType<typeof createClient>>;
@@ -207,8 +215,31 @@ export async function finalizeTemplateUpload(input: {
 
   // Open it for real. The checks live in lib/pdf/validate-template so they can
   // be tested against real files.
-  const check = await validateTemplatePdf(new Uint8Array(await blob.arrayBuffer()), kind);
+  const uploaded = new Uint8Array(await blob.arrayBuffer());
+  const check = await validateTemplatePdf(uploaded, kind);
   if (!check.ok) return discard(check.error);
+
+  // Shrink the photos so every plan made from this stays under the 5 MB email
+  // limit. Strictly an improvement on top: if anything about it fails, the file
+  // exactly as uploaded is kept, and the upload goes through as before.
+  let bytesAfter = uploaded.length;
+  try {
+    const optimized = await optimizePdfImages(uploaded);
+    const stillValid = (await validateTemplatePdf(optimized.bytes, kind)).ok;
+
+    if (stillValid && optimized.after < optimized.before) {
+      const { error: replaceError } = await supabase.storage
+        .from(PDF_BUCKET)
+        .upload(input.path, optimized.bytes, { contentType: 'application/pdf', upsert: true });
+      if (!replaceError) bytesAfter = optimized.after;
+    }
+  } catch (cause) {
+    // Never the file itself — only what went wrong.
+    console.error('[templates] optimizing an upload failed; keeping it as uploaded', {
+      path: input.path,
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
+  }
 
   // One pending draft per slot. Uploading again replaces the previous draft
   // rather than stacking them up — a draft never went live, so it is not history.
@@ -249,11 +280,17 @@ export async function finalizeTemplateUpload(input: {
     entityType: 'template',
     entityId: row.id,
     summary: `A new version of ${slotLabel(kind, clinic.name)} was uploaded and is waiting to be checked`,
-    metadata: { kind, clinicSlug: input.clinicSlug, pageCount: check.pageCount },
+    metadata: {
+      kind,
+      clinicSlug: input.clinicSlug,
+      pageCount: check.pageCount,
+      bytesUploaded: uploaded.length,
+      bytesStored: bytesAfter,
+    },
   });
 
   revalidatePath('/admin/templates');
-  return { ok: true, draftId: row.id };
+  return { ok: true, draftId: row.id, bytesBefore: uploaded.length, bytesAfter };
 }
 
 // -----------------------------------------------------------------------------

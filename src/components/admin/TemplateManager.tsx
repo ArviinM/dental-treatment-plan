@@ -196,7 +196,14 @@ function SlotRow({
         return;
       }
 
-      toast.success('Uploaded. Check the sample below — nothing changes until you publish.');
+      // Said out loud because email size is what people have complained about.
+      const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
+      toast.success('Uploaded. Check the sample below — nothing changes until you publish.', {
+        description:
+          result.bytesAfter < result.bytesBefore
+            ? `Photos made lighter so plans fit in an email: ${mb(result.bytesBefore)} → ${mb(result.bytesAfter)}.`
+            : undefined,
+      });
     } catch {
       // Whatever went wrong, the admin gets a sentence and the page keeps
       // working — never the "This page couldn't load" crash that was reported.

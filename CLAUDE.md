@@ -121,7 +121,14 @@ image falls back to the bundled one.
 
 **`pdfjs-dist` must stay lazily imported.** It touches `DOMMatrix` at module scope, which breaks the production build when a prerendered page can reach it. See `getPdfJs()` in `services/pdfParser.ts`.
 
-**Generated PDFs often exceed 5 MB**, over most email attachment limits. The weight is in the template assets — `public/templates` alone is 28 MB — not the drawn content.
+**Plans must stay under 5 MB** — Ericka emails them, and the limit is hard. The
+weight is always the template photos, never the drawn content. Canva exports
+print-sized (and sometimes lossless) photos, so `finalizeTemplateUpload` runs
+every upload through `lib/pdf/optimize-images.ts` before it becomes a draft;
+it only ever touches plain RGB/grey photos and never masks or CMYK. The renderer
+copies all template pages in ONE `copyPages` call so continuation pages share
+their artwork — copying per page re-embedded it, ~0.5 MB a page. Both are
+guarded by `tests/integration/plan-size.test.ts` (read-only, safe to run).
 
 **Tests: `yarn test` (unit, safe) and `yarn test:integration` (REAL DATABASE).**
 The integration suite creates and deletes real auth users and rows in the live

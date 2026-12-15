@@ -115,9 +115,42 @@ export async function generateTreatmentPlanPdf({
     loadTeamTemplate(team, templateOverrides?.teamPath),
   ]);
 
+  // Split the treatments into pages first, so we know how many treatment pages
+  // the template has to supply before copying anything.
+  const validItems = data.items.filter(item => item.itemCode || item.description);
+  const itemsPerPage = settings.maxRowsPerPage;
+  const itemPages: typeof validItems[] = [];
+
+  for (let i = 0; i < validItems.length; i += itemsPerPage) {
+    itemPages.push(validItems.slice(i, i + itemsPerPage));
+  }
+
+  // Ensure at least one treatment page
+  if (itemPages.length === 0) {
+    itemPages.push([]);
+  }
+
+  // Every template page the plan needs — the cover, then one per treatment
+  // page — copied in ONE call.
+  //
+  // This matters for size. pdf-lib de-duplicates shared resources only within a
+  // single copyPages call. Copying a page per call, as this used to, embedded
+  // the continuation page's photo again for every extra treatment page: each one
+  // added ~0.55 MB, and a long plan blew past the 5 MB email limit on a single
+  // repeated picture.
+  const lastTemplatePage = templatePdf.getPageCount() - 1;
+  const treatmentSources = itemPages.map((_, pageIndex) =>
+    Math.min(
+      pageIndex === 0 ? TEMPLATE_PAGE.firstTreatment : TEMPLATE_PAGE.continuation,
+      lastTemplatePage
+    )
+  );
+  const [coverPage, ...treatmentTemplatePages] = await pdfDoc.copyPages(templatePdf, [
+    TEMPLATE_PAGE.cover,
+    ...treatmentSources,
+  ]);
+
   // ============ PAGE 1: COVER PAGE ============
-  // Copy cover page from template (page 0)
-  const [coverPage] = await pdfDoc.copyPages(templatePdf, [TEMPLATE_PAGE.cover]);
   pdfDoc.addPage(coverPage);
   
   // Draw intro text above patient name box
@@ -207,34 +240,13 @@ export async function generateTreatmentPlanPdf({
   });
 
   // ============ PAGE 2+: TREATMENT TABLE ============
-  // Filter valid items
-  const validItems = data.items.filter(item => item.itemCode || item.description);
-  
-  // Split items into pages
-  const itemsPerPage = settings.maxRowsPerPage;
-  const itemPages: typeof validItems[] = [];
-  
-  for (let i = 0; i < validItems.length; i += itemsPerPage) {
-    itemPages.push(validItems.slice(i, i + itemsPerPage));
-  }
-  
-  // Ensure at least one treatment page
-  if (itemPages.length === 0) {
-    itemPages.push([]);
-  }
-  
   // Create treatment pages
   for (let pageIndex = 0; pageIndex < itemPages.length; pageIndex++) {
     const pageItems = itemPages[pageIndex];
     const isLastPage = pageIndex === itemPages.length - 1;
     
-    // Copy treatment page template (page 1 for first, page 2 for continuation)
-    const templatePageIndex =
-      pageIndex === 0 ? TEMPLATE_PAGE.firstTreatment : TEMPLATE_PAGE.continuation;
-    const availablePages = templatePdf.getPageCount();
-    const sourcePageIndex = Math.min(templatePageIndex, availablePages - 1);
-    
-    const [treatmentPage] = await pdfDoc.copyPages(templatePdf, [sourcePageIndex]);
+    // Already copied, with the cover, in a single call above.
+    const treatmentPage = treatmentTemplatePages[pageIndex];
     pdfDoc.addPage(treatmentPage);
     
     // Table dimensions
